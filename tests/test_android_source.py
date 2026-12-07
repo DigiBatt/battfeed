@@ -188,7 +188,9 @@ def test_soc_stays_off_by_default():
     (sample,) = source.poll()
     assert "state_of_charge_percent" not in sample
     # The default poll never even reads sysfs capacity.
-    assert not any(call[0] == "cat" and str(call[1]).endswith("capacity") for call in backend.shell_calls)
+    assert not any(
+        call[0] == "cat" and str(call[1]).endswith("capacity") for call in backend.shell_calls
+    )
 
 
 def test_use_sysfs_false_never_touches_sysfs():

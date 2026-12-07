@@ -84,5 +84,5 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 # Optional integrations without type stubs, imported lazily behind extras.
-module = ["bdf", "bdf.*", "wmi", "bleak", "bleak.*", "usb", "usb.*"]
+module = ["bdf", "bdf.*", "wmi", "pythoncom", "bleak", "bleak.*", "usb", "usb.*"]
 ignore_missing_imports = true

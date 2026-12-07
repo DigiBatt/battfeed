@@ -7,7 +7,9 @@ import logging
 import platform
 import sys
 import threading
-from typing import Any, Mapping
+import time
+from collections import deque
+from typing import Any, Callable, Mapping
 
 __all__ = ["WmiBatterySource"]
 
@@ -24,6 +26,32 @@ CIMV2_NAMESPACE = "root\\cimv2"
 #: be treated as absent -- a discharge rate of 2147483648 mW is not a reading.
 #: Signed readings of the same bit pattern (-2147483648) are recognised too.
 UNKNOWN_SENTINEL = 0x80000000
+
+#: Remaining-capacity change points older than this are dropped from the
+#: slope that stands in for an unknown rate.
+SLOPE_WINDOW_S = 300.0
+
+#: The slope needs change points at least this far apart. Firmware updates
+#: RemainingCapacity in steps (every ~30 s on the HP this was built on), and a
+#: change is only seen at the next poll, so a short span is mostly timing error.
+SLOPE_MIN_SPAN_S = 50.0
+
+#: With no capacity change for this long, the last slope no longer describes
+#: the present and the rate is reported as unknown again.
+SLOPE_STALE_S = 120.0
+
+#: Thermal-zone readings outside this band are not battery temperatures.
+_PLAUSIBLE_CELSIUS = (-30.0, 100.0)
+
+#: A zone the embedded controller never fills reads its register's 0 degC as
+#: exactly 273.2 K (``\_TZ.PCHZ`` on the HP this was built on), so that
+#: value is taken as "no reading" rather than as a cold battery.
+_UNFILLED_ZONE_TENTHS_K = 2732
+
+#: Performance-counter class (``root\cimv2``) that publishes the ACPI thermal
+#: zones without administrator rights; ``MSAcpi_ThermalZoneTemperature`` in
+#: ``root\wmi`` holds the same data but is refused to ordinary users.
+_THERMAL_ZONE_CLASS = "Win32_PerfFormattedData_Counters_ThermalZoneInformation"
 
 #: ``BatteryStaticData.Capabilities`` bit (ACPI ``BATTERY_CAPACITY_RELATIVE``)
 #: set by packs that report capacity as a unitless relative number instead of
@@ -75,6 +103,27 @@ class WmiBatterySource:
       power, so current is computed as ``power_watt / voltage_volt`` (0.0
       when the reported voltage is zero, to avoid dividing by zero). It
       inherits the sign of ``power_watt``.
+    * When the rate is unknown (plenty of firmware reports the discharge rate
+      as the 0x80000000 sentinel for as long as the machine runs on battery),
+      ``power_watt`` is the slope of ``RemainingCapacity`` instead: energy
+      change between the oldest and newest capacity change points in the last
+      :data:`SLOPE_WINDOW_S` seconds, divided by the time between them. It is
+      an average over that window, so it lags a step in load by up to the
+      window, and it is reported only once the change points span
+      :data:`SLOPE_MIN_SPAN_S` and the newest is under :data:`SLOPE_STALE_S`
+      old. Samples carrying it also carry ``current_from_capacity_slope = 1``.
+      A plug or unplug (``PowerOnline`` flipping) starts the slope afresh.
+      With neither a rate nor a slope, ``power_watt`` and ``current_ampere``
+      are omitted rather than reported as zero. A BDF CSV run infers its
+      columns from the first batch, so one started in that state has no
+      current column unless the columns are given explicitly.
+    * ``temperature_t1_celsius`` is the battery thermal zone the firmware
+      publishes, if any (``\\_TZ.BATZ`` on HP machines), read from the
+      ``Win32_PerfFormattedData_Counters_ThermalZoneInformation`` counters in
+      ``root\\cimv2``. It is a sensor in the battery area chosen by the
+      firmware, not necessarily a cell thermistor, and resolves 1 K on the
+      machines seen so far. The Windows battery driver itself does not report
+      a temperature on common ACPI laptops.
     * ``state_of_charge_percent`` is ``100 x RemainingCapacity /
       FullChargedCapacity`` (the latter from the ``BatteryFullChargedCapacity``
       class), clamped to 0..100 and omitted whenever either number is missing
@@ -102,9 +151,21 @@ class WmiBatterySource:
             ``battfeed discover --source wmi``. A selector that matches
             nothing raises ``ValueError`` at construction, provided the
             enumeration itself is readable.
+        temperature_zone: Which ACPI thermal zone supplies
+            ``temperature_t1_celsius``. ``"auto"`` (default) takes the first
+            zone whose last name segment starts with ``BAT`` (``\\_TZ.BATZ``);
+            any other string names a zone by its full name or last segment,
+            case-insensitively; ``None`` or ``""`` disables the column.
+        clock: Monotonic clock for the capacity slope (tests).
     """
 
-    def __init__(self, name: str = "wmi", instance: int | str | None = None) -> None:
+    def __init__(
+        self,
+        name: str = "wmi",
+        instance: int | str | None = None,
+        temperature_zone: str | None = "auto",
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         try:
             import wmi
         except ImportError as exc:
@@ -122,6 +183,10 @@ class WmiBatterySource:
         self._local.root = wmi.WMI(namespace=WMI_NAMESPACE)
         self._cimv2_unavailable = False
         self._no_cycle_count_class = False
+        self._temperature_zone = (temperature_zone or "").strip() or None
+        self._no_temperature_zone = self._temperature_zone is None
+        self._clock = clock or time.monotonic
+        self._trends: dict[str, _CapacityTrend] = {}
         if instance is not None:
             self._validate_instance()
 
@@ -198,6 +263,11 @@ class WmiBatterySource:
                 "voltage from BatteryStatus.Voltage (mV); power from "
                 "ChargeRate/DischargeRate (mW); current derived as power/voltage, "
                 "not measured. Positive current = charging (BDF convention). "
+                "When the rate is unknown, power is the RemainingCapacity slope "
+                f"over up to {SLOPE_WINDOW_S:.0f} s (samples flagged "
+                "current_from_capacity_slope = 1), else omitted. "
+                "temperature_t1_celsius is the firmware's battery thermal zone "
+                "(ACPI thermal-zone counters), not necessarily a cell thermistor. "
                 "State of charge is RemainingCapacity/FullChargedCapacity; "
                 "capacities are milliwatt-hour unless capacity_relative is set. "
                 "Fields reported as 0x80000000 (unknown) are omitted rather than "
@@ -215,6 +285,9 @@ class WmiBatterySource:
                     info[key] = value
             if selected.get("cycle_count") is not None:
                 info["cycle_count"] = selected["cycle_count"]
+        zone = self._battery_zone_reading()
+        if zone is not None:
+            info["temperature_zone"] = zone[0]
         return info
 
     def poll(self) -> list[dict[str, float | int]]:
@@ -230,20 +303,30 @@ class WmiBatterySource:
             self._connection, "BatteryFullChargedCapacity", "FullChargedCapacity", statuses
         )
         cycle_counts = self._cycle_counts(statuses)
+        zone = self._battery_zone_reading()
+        now = self._clock()
         samples: list[dict[str, float | int]] = []
         for index in self._selected_indices(statuses):
             status = statuses[index]
             voltage_volt = (_number(_prop(status, "Voltage")) or 0.0) / 1000.0
-            charge_mw = _number(_prop(status, "ChargeRate")) or 0.0
-            discharge_mw = _number(_prop(status, "DischargeRate")) or 0.0
-            power_watt = (charge_mw - discharge_mw) / 1000.0
-            current_ampere = power_watt / voltage_volt if voltage_volt > 0 else 0.0
-            sample: dict[str, float | int] = {
-                "voltage_volt": voltage_volt,
-                "current_ampere": current_ampere,
-                "power_watt": power_watt,
-            }
-            soc = _state_of_charge(_number(_prop(status, "RemainingCapacity")), capacities[index])
+            remaining = _number(_prop(status, "RemainingCapacity"))
+            trend = self._trends.setdefault(
+                _instance_key(status) or f"index:{index}", _CapacityTrend()
+            )
+            slope_watt = trend.update(now, remaining, _flag(_prop(status, "PowerOnline")))
+            power_watt = _rate_watt(
+                _number(_prop(status, "ChargeRate")), _number(_prop(status, "DischargeRate"))
+            )
+            sample: dict[str, float | int] = {"voltage_volt": voltage_volt}
+            if power_watt is None and slope_watt is not None:
+                power_watt = slope_watt
+                sample["current_from_capacity_slope"] = 1
+            if power_watt is not None:
+                sample["current_ampere"] = power_watt / voltage_volt if voltage_volt > 0 else 0.0
+                sample["power_watt"] = power_watt
+            if zone is not None:
+                sample["temperature_t1_celsius"] = zone[1]
+            soc = _state_of_charge(remaining, capacities[index])
             if soc is not None:
                 sample["state_of_charge_percent"] = soc
             cycle_count = cycle_counts[index]
@@ -336,6 +419,31 @@ class WmiBatterySource:
         ]
 
     # -- enrichment lookups ---------------------------------------------------
+
+    def _battery_zone_reading(self) -> tuple[str, float] | None:
+        """``(zone name, degC)`` of the battery thermal zone, or None.
+
+        A machine whose counters list no matching zone never grows one, so a
+        miss on the first read disables the lookup for the rest of the run, as
+        for ``BatteryCycleCount``. An implausible reading (or a transient
+        counter failure) only skips this poll.
+        """
+        if self._no_temperature_zone:
+            return None
+        rows = _query(self._cimv2(), _THERMAL_ZONE_CLASS)
+        if rows is None:
+            if self._cimv2_unavailable:
+                self._no_temperature_zone = True
+            return None
+        row = _pick_zone(rows, self._temperature_zone or "auto")
+        if row is None:
+            logger.debug("no thermal zone matches %r; temperature omitted", self._temperature_zone)
+            self._no_temperature_zone = True
+            return None
+        celsius = _zone_celsius(row)
+        if celsius is None:
+            return None
+        return _text(_prop(row, "Name")) or "", celsius
 
     def _cycle_counts(self, statuses: list[Any]) -> list[float | None]:
         """Per-pack cycle count, probed at most once when the class is absent.
@@ -437,6 +545,99 @@ def _win32_fields(row: Any | None) -> dict[str, Any]:
         "chemistry": _WIN32_CHEMISTRY.get(_int(_prop(row, "Chemistry")) or 0),
     }
     return {key: value for key, value in fields.items() if value is not None}
+
+
+class _CapacityTrend:
+    """Change points of one pack's ``RemainingCapacity``, for a slope in watts.
+
+    Only changes are kept: firmware holds the register for tens of seconds
+    between updates, so the time between two polls that read the same value
+    says nothing about the rate. The slope runs from the oldest kept change to
+    the newest, which spreads the poll-timing error of each end across the
+    whole window.
+    """
+
+    def __init__(self) -> None:
+        self._changes: deque[tuple[float, float]] = deque()
+        self._last: float | None = None
+        self._online: bool | None = None
+
+    def update(self, now: float, remaining_mwh: float | None, online: bool | None) -> float | None:
+        if online is not None and self._online is not None and online != self._online:
+            # Plugging in or out changes the rate abruptly; a slope across the
+            # moment would average two different regimes.
+            self._changes.clear()
+            self._last = None
+        if online is not None:
+            self._online = online
+        if remaining_mwh is not None:
+            if self._last is not None and remaining_mwh != self._last:
+                self._changes.append((now, remaining_mwh))
+            self._last = remaining_mwh
+        while self._changes and now - self._changes[0][0] > SLOPE_WINDOW_S:
+            self._changes.popleft()
+        if len(self._changes) < 2:
+            return None
+        (t0, e0), (t1, e1) = self._changes[0], self._changes[-1]
+        if t1 - t0 < SLOPE_MIN_SPAN_S or now - t1 > SLOPE_STALE_S:
+            return None
+        # mWh per second -> W: x 3600 s/h / 1000 mW/W.
+        return (e1 - e0) / (t1 - t0) * 3.6
+
+
+def _rate_watt(charge_mw: float | None, discharge_mw: float | None) -> float | None:
+    """Net power in W from the two rate registers, or None when it is unknown.
+
+    A known zero says nothing while the other register is unknown (the pack
+    may be moving charge the other way), so it only counts when both are
+    known. A known non-zero register shows which way charge is flowing, and
+    then the unknown one is taken as idle.
+    """
+    if charge_mw is not None and discharge_mw is not None:
+        return (charge_mw - discharge_mw) / 1000.0
+    if charge_mw:
+        return charge_mw / 1000.0
+    if discharge_mw:
+        return -discharge_mw / 1000.0
+    return None
+
+
+def _flag(value: Any) -> bool | None:
+    """A WMI boolean, or None when absent."""
+    return value if isinstance(value, bool) else None
+
+
+def _pick_zone(rows: list[Any], wanted: str) -> Any | None:
+    """The thermal-zone row ``wanted`` names (``"auto"``: the first BAT* zone)."""
+    wanted = wanted.strip().lower()
+    for row in rows:
+        name = (_text(_prop(row, "Name")) or "").strip().lower()
+        if not name:
+            continue
+        last = name.rsplit(".", 1)[-1]
+        if wanted == "auto":
+            if last.startswith("bat"):
+                return row
+        elif wanted in (name, last):
+            return row
+    return None
+
+
+def _zone_celsius(row: Any) -> float | None:
+    """Degrees Celsius from a thermal-zone counter row, or None if implausible.
+
+    ``HighPrecisionTemperature`` is tenths of a kelvin and ``Temperature``
+    whole kelvin; the former is preferred where the counter set has it.
+    """
+    tenths = _number(_prop(row, "HighPrecisionTemperature"))
+    kelvin = tenths / 10.0 if tenths else _number(_prop(row, "Temperature"))
+    if not kelvin:
+        return None
+    if tenths == _UNFILLED_ZONE_TENTHS_K or (not tenths and kelvin == 273):
+        return None
+    celsius = round(kelvin - 273.15, 2)
+    low, high = _PLAUSIBLE_CELSIUS
+    return celsius if low <= celsius <= high else None
 
 
 def _fill_missing(target: dict[str, Any], extra: Mapping[str, Any]) -> None:
