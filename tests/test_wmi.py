@@ -248,10 +248,183 @@ def test_state_of_charge_clamped_to_100(monkeypatch):
 
 @pytest.mark.parametrize("sentinel", [UNKNOWN_SENTINEL, -UNKNOWN_SENTINEL])
 def test_unknown_rate_sentinel_is_absent_not_a_number(monkeypatch, sentinel):
+    # The known register reads 0, which says nothing while the other is unknown.
     _healthy(monkeypatch, BatteryStatus=[_status(ChargeRate=sentinel, DischargeRate=0)])
     sample = WmiBatterySource().poll()[0]
-    assert sample["power_watt"] == 0.0  # not 2 147 483 W
-    assert sample["current_ampere"] == 0.0
+    assert "power_watt" not in sample  # neither 2 147 483 W nor a false 0 W
+    assert "current_ampere" not in sample
+    assert sample["voltage_volt"] == pytest.approx(16.844)
+
+
+def test_a_known_nonzero_rate_survives_an_unknown_partner(monkeypatch):
+    _healthy(
+        monkeypatch, BatteryStatus=[_status(ChargeRate=0x80000000, DischargeRate=18000)]
+    )
+    sample = WmiBatterySource().poll()[0]
+    assert sample["power_watt"] == pytest.approx(-18.0)
+    assert "current_from_capacity_slope" not in sample
+
+
+# --- capacity slope standing in for an unknown rate -------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _on_battery(remaining: int, **overrides: Any) -> FakeRow:
+    """This HP on battery: discharge rate unknown, charge rate a known 0."""
+    values = {
+        "Voltage": 15500,
+        "ChargeRate": 0,
+        "DischargeRate": -0x80000000,
+        "RemainingCapacity": remaining,
+        "PowerOnline": False,
+    }
+    values.update(overrides)
+    return _status(**values)
+
+
+def _drain(source, clock, rows, start: int, step_mwh: int, polls: int, *, period: int = 3):
+    """Poll every 10 s while the register drops ``step_mwh`` every ``period`` polls."""
+    samples = []
+    remaining = start
+    for index in range(polls):
+        if index and index % period == 0:
+            remaining -= step_mwh
+        rows[0] = _on_battery(remaining)
+        samples.append(source.poll()[0])
+        clock.now += 10.0
+    return samples
+
+
+def test_unknown_discharge_rate_falls_back_to_the_capacity_slope(monkeypatch):
+    rows = [_on_battery(63458)]
+    _healthy(monkeypatch, BatteryStatus=rows)
+    clock = _Clock()
+    source = WmiBatterySource(clock=clock)
+    # 350 mWh every 30 s is 42 W out of the pack.
+    samples = _drain(source, clock, rows, 63458, 350, polls=16)
+    # Nothing until the change points span SLOPE_MIN_SPAN_S, and never a 0 W guess.
+    assert all("current_ampere" not in s for s in samples[:6])
+    last = samples[-1]
+    assert last["current_from_capacity_slope"] == 1
+    assert last["power_watt"] == pytest.approx(-42.0, rel=1e-6)
+    assert last["current_ampere"] == pytest.approx(-42.0 / 15.5, rel=1e-6)
+
+
+def test_the_slope_goes_unknown_when_the_capacity_stops_moving(monkeypatch):
+    rows = [_on_battery(63458)]
+    _healthy(monkeypatch, BatteryStatus=rows)
+    clock = _Clock()
+    source = WmiBatterySource(clock=clock)
+    samples = _drain(source, clock, rows, 63458, 350, polls=16)
+    assert "power_watt" in samples[-1]
+    held = samples[-1]
+    remaining = 63458 - 350 * 5
+    for _ in range(int(wmi_battery.SLOPE_STALE_S // 10) + 1):
+        rows[0] = _on_battery(remaining)
+        held = source.poll()[0]
+        clock.now += 10.0
+    assert "power_watt" not in held
+
+
+def test_plugging_in_restarts_the_slope(monkeypatch):
+    rows = [_on_battery(63458)]
+    _healthy(monkeypatch, BatteryStatus=rows)
+    clock = _Clock()
+    source = WmiBatterySource(clock=clock)
+    _drain(source, clock, rows, 63458, 350, polls=16)
+    # Charger connected, rates still unknown: the discharge slope must not carry over.
+    rows[0] = _on_battery(61700, PowerOnline=True, DischargeRate=0, ChargeRate=-0x80000000)
+    sample = source.poll()[0]
+    assert "power_watt" not in sample
+
+
+def test_a_known_rate_wins_over_the_slope(monkeypatch):
+    rows = [_on_battery(63458)]
+    _healthy(monkeypatch, BatteryStatus=rows)
+    clock = _Clock()
+    source = WmiBatterySource(clock=clock)
+    _drain(source, clock, rows, 63458, 350, polls=16)
+    rows[0] = _on_battery(61708, DischargeRate=30000)
+    sample = source.poll()[0]
+    assert sample["power_watt"] == pytest.approx(-30.0)
+    assert "current_from_capacity_slope" not in sample
+
+
+# --- battery thermal zone -----------------------------------------------------
+
+
+def _zones(**overrides: Any) -> list[FakeRow]:
+    """The thermal zones this HP publishes (a subset), tenths of a kelvin."""
+    temps = {"\\_TZ.PCHZ": 2732, "\\_TZ.CHGZ": 3162, "\\_TZ.BATZ": 3082, "\\_TZ.CPUZ": 3432}
+    temps.update(overrides)
+    return [
+        FakeRow(Name=name, Temperature=tenths // 10, HighPrecisionTemperature=tenths)
+        for name, tenths in temps.items()
+    ]
+
+
+def _with_zones(monkeypatch, zones: Any):
+    classes = {
+        "BatteryStatus": [_status()],
+        "BatteryFullChargedCapacity": [
+            FakeRow(InstanceName="ACPI\\PNP0C0A\\1_0", Tag=21, FullChargedCapacity=62903)
+        ],
+    }
+    return _install(
+        monkeypatch, classes, cimv2={wmi_battery._THERMAL_ZONE_CLASS: zones}
+    )
+
+
+def test_temperature_comes_from_the_battery_thermal_zone(monkeypatch):
+    _with_zones(monkeypatch, _zones())
+    source = WmiBatterySource()
+    assert source.poll()[0]["temperature_t1_celsius"] == pytest.approx(35.05)
+    assert source.metadata()["temperature_zone"] == "\\_TZ.BATZ"
+
+
+def test_a_named_zone_can_be_chosen(monkeypatch):
+    _with_zones(monkeypatch, _zones())
+    sample = WmiBatterySource(temperature_zone="chgz").poll()[0]
+    assert sample["temperature_t1_celsius"] == pytest.approx(43.05)
+
+
+def test_no_battery_zone_means_no_temperature_and_one_probe(monkeypatch):
+    zones = [z for z in _zones() if not z.Name.endswith("BATZ")]
+
+    class Counting(list):
+        reads = 0
+
+        def __iter__(self):
+            Counting.reads += 1
+            return super().__iter__()
+
+    _with_zones(monkeypatch, Counting(zones))
+    source = WmiBatterySource()
+    for _ in range(3):
+        assert "temperature_t1_celsius" not in source.poll()[0]
+    assert Counting.reads == 1
+
+
+def test_an_implausible_zone_reading_is_dropped(monkeypatch):
+    # 273.2 K is an unfilled zone's 0 degC register, like PCHZ on this HP.
+    _with_zones(monkeypatch, _zones(**{"\\_TZ.BATZ": 2732}))
+    assert "temperature_t1_celsius" not in WmiBatterySource().poll()[0]
+    _with_zones(monkeypatch, _zones(**{"\\_TZ.BATZ": 4232}))  # 150 degC
+    assert "temperature_t1_celsius" not in WmiBatterySource().poll()[0]
+
+
+def test_the_temperature_can_be_switched_off(monkeypatch):
+    module = _with_zones(monkeypatch, _zones())
+    sample = WmiBatterySource(temperature_zone=None).poll()[0]
+    assert "temperature_t1_celsius" not in sample
+    assert "root\\cimv2" not in module.connected
 
 
 def test_unknown_remaining_capacity_suppresses_state_of_charge(monkeypatch):
@@ -651,6 +824,10 @@ def test_samples_carry_only_canonical_bdf_keys(monkeypatch):
     assert all(isinstance(value, (int, float)) for value in sample.values())
 
 
+def _root_wmi(module) -> list[str]:
+    return [name for name in module.connected if name == "root\\wmi"]
+
+
 def test_sentinel_constant_is_the_documented_value():
     assert wmi_battery.UNKNOWN_SENTINEL == 0x80000000 == 2147483648
 
@@ -684,7 +861,7 @@ def test_poll_from_another_thread_makes_its_own_connection(monkeypatch):
     assert len(results) == 1 and not isinstance(results[0], Exception), results
     assert results[0][0]["voltage_volt"] == pytest.approx(16.844)
     # A second connection, made by and for the worker thread.
-    assert module.connected == ["root\\wmi", "root\\wmi"]
+    assert _root_wmi(module) == ["root\\wmi", "root\\wmi"]
 
 
 def test_each_thread_keeps_its_own_connection_across_polls(monkeypatch):
@@ -701,4 +878,6 @@ def test_each_thread_keeps_its_own_connection_across_polls(monkeypatch):
     thread.start()
     thread.join(timeout=10)
 
-    assert module.connected == ["root\\wmi", "root\\wmi"]
+    assert _root_wmi(module) == ["root\\wmi", "root\\wmi"]
+    # The thermal zones live in root\cimv2; a missing namespace is tried once.
+    assert module.connected.count("root\\cimv2") <= 1
