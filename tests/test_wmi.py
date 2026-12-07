@@ -257,9 +257,7 @@ def test_unknown_rate_sentinel_is_absent_not_a_number(monkeypatch, sentinel):
 
 
 def test_a_known_nonzero_rate_survives_an_unknown_partner(monkeypatch):
-    _healthy(
-        monkeypatch, BatteryStatus=[_status(ChargeRate=0x80000000, DischargeRate=18000)]
-    )
+    _healthy(monkeypatch, BatteryStatus=[_status(ChargeRate=0x80000000, DischargeRate=18000)])
     sample = WmiBatterySource().poll()[0]
     assert sample["power_watt"] == pytest.approx(-18.0)
     assert "current_from_capacity_slope" not in sample
@@ -377,9 +375,7 @@ def _with_zones(monkeypatch, zones: Any):
             FakeRow(InstanceName="ACPI\\PNP0C0A\\1_0", Tag=21, FullChargedCapacity=62903)
         ],
     }
-    return _install(
-        monkeypatch, classes, cimv2={wmi_battery._THERMAL_ZONE_CLASS: zones}
-    )
+    return _install(monkeypatch, classes, cimv2={wmi_battery._THERMAL_ZONE_CLASS: zones})
 
 
 def test_temperature_comes_from_the_battery_thermal_zone(monkeypatch):

@@ -322,9 +322,7 @@ class WmiBatterySource:
                 power_watt = slope_watt
                 sample["current_from_capacity_slope"] = 1
             if power_watt is not None:
-                sample["current_ampere"] = (
-                    power_watt / voltage_volt if voltage_volt > 0 else 0.0
-                )
+                sample["current_ampere"] = power_watt / voltage_volt if voltage_volt > 0 else 0.0
                 sample["power_watt"] = power_watt
             if zone is not None:
                 sample["temperature_t1_celsius"] = zone[1]
