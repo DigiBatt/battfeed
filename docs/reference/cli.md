@@ -25,7 +25,7 @@ Scans for devices the hardware sources can collect from and prints ready-to-past
 
 MC3000 chargers are found by their advertised FFE0 BLE service (a charger connected to another program stops advertising — close that program first). Android candidates are devices connected to adb plus wireless-debugging listeners seen over mDNS (unreliable on Windows; `adb connect ip:port` a phone that is not listed).
 
-When exactly one device is in range, skip the scan-then-paste step: `--opt address=auto` (mc3000) and `--opt serial=auto` (android) resolve the single unambiguous device at start-up and fail with the candidate list otherwise — never a silent guess, so unattended runs stay deterministic.
+When exactly one device is in range, skip the scan-then-paste step: `--opt address=auto` (mc3000) and `--opt serial=auto` (android, ecoflow) resolve the single unambiguous device at start-up and fail with the candidate list otherwise — never a silent guess, so unattended runs stay deterministic.
 
 ## `battfeed collect`
 

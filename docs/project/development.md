@@ -56,7 +56,7 @@ Everything lives under `src/battfeed/`:
 - `harvester.py` — the loop that polls a source and hands samples to a sink,
   on a timer, with retry-and-back-off when a device is flaky.
 - `sources/` — the built-in sources: `simulator`, `csvtail`, `wmi`,
-  `mc3000`, `android`, `dji`, plus `streaming.py`, a base class for
+  `mc3000`, `android`, `dji`, `ecoflow`, plus `streaming.py`, a base class for
   push-style hardware.
 - `sinks/` — where data goes: a BDF CSV file, a routing sink that splits one
   stream into one file per battery and test run, an HTTP push sink, and a
@@ -103,7 +103,7 @@ someone else's source.
 
 ## What is built and what is next
 
-Built: the collector core; the six sources above; all four sinks; the import
+Built: the collector core; the seven sources above; all four sinks; the import
 command with its dedupe record and quarantine; the streaming base and testing
 kit; config files and secret handling; and the CI and service-install docs.
 

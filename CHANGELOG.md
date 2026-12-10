@@ -8,6 +8,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Added
 
+- EcoFlow source (`ecoflow`): one battery pack of an EcoFlow power station through EcoFlow's official developer cloud API (`GET /iot-open/sign/device/quota/all`, HMAC-SHA256 signed). Core columns are pack voltage, signed current, pack temperature, state of charge and cycle count; `extended=true` adds state of health, capacities, cell extremes, per-cell voltages and thermistors, and power flows. The client can only reach the device-list and quota endpoints. Fetches are paced by `min_interval_s`, an offline station yields no samples, `serial=auto` resolves the account's single device, `discover()` lists the account's devices, and `api=mock` simulates a DELTA 2. Keys come from `ECOFLOW_ACCESS_KEY`/`ECOFLOW_SECRET_KEY` and are registered with the CLI's secret scrubber.
+
 - WMI source: state of charge, cycle count, and real static data. Each poll
   now also carries `state_of_charge_percent`
   (`RemainingCapacity`/`FullChargedCapacity`, matched per pack by

@@ -48,7 +48,9 @@ pip install battfeed
 
 The Android source needs only the `adb` executable (Android platform-tools) on
 your PATH; the `dji` import source needs the external `dji-log` binary (on your
-PATH or via `DJI_LOG_BIN`). Neither needs a Python extra.
+PATH or via `DJI_LOG_BIN`). Neither needs a Python extra, and neither does the
+`ecoflow` source, which only needs EcoFlow developer keys in
+`ECOFLOW_ACCESS_KEY` and `ECOFLOW_SECRET_KEY`.
 
 ## Quickstart
 
@@ -317,6 +319,7 @@ so an hour-long tape replays in milliseconds. See `examples/streaming_source.py`
 | `wmi`       | `WmiBatterySource`    | Polls the local Windows battery via WMI (`battfeed[wmi]`, Windows only).     |
 | `mc3000`    | `Mc3000Source`        | SkyRC MC3000 charger/analyzer, one slot per instance, over BLE/USB (or a built-in mock transport for demos). |
 | `android`   | `AndroidBatterySource` | Android device battery via `adb` (dumpsys + sysfs); pure stdlib.           |
+| `ecoflow`   | `EcoflowSource`       | One battery pack of an EcoFlow power station (DELTA 2 family) through EcoFlow's official developer cloud API; pure stdlib, needs the account's developer keys. |
 | `dji`       | `DjiFlightLogSource`  | Import DJI Fly flight-log records (`*.txt`/`*.dat`) as one BDF file per (aircraft+battery, flight), via `battfeed import`. Wraps the external `dji-log` binary. Record files come from untrusted media, so battfeed passes the path safely to `dji-log` and quarantines anything malformed. Decrypting v13+ records calls DJI's keychain API. |
 
 ## Non-goals

@@ -312,6 +312,10 @@ def _resolve_source(args: argparse.Namespace, cfg: Config | None) -> tuple[str, 
 #: value-scrubber with that env value. Future credentialed sources add a row.
 _SOURCE_SECRET_ENV: dict[str, tuple[tuple[str, str], ...]] = {
     "dji": (("api_key", "DJI_API_KEY"),),
+    "ecoflow": (
+        ("access_key", "ECOFLOW_ACCESS_KEY"),
+        ("secret_key", "ECOFLOW_SECRET_KEY"),
+    ),
 }
 
 

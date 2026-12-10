@@ -41,7 +41,7 @@ Optional capability lives behind extras; the core never grows a dependency:
 | `battfeed[bdf]` | batterydf | `validate_file()`: check output against the BDF reference implementation |
 | `battfeed[dev]` | pytest, ruff, mypy | the development toolchain |
 
-The `android` source needs only the `adb` executable on your PATH; the `dji` import source needs the external `dji-log` binary. Neither needs a Python extra.
+The `android` source needs only the `adb` executable on your PATH; the `dji` import source needs the external `dji-log` binary. Neither needs a Python extra, and neither does the `ecoflow` source, which only needs EcoFlow developer keys in `ECOFLOW_ACCESS_KEY` and `ECOFLOW_SECRET_KEY`.
 
 ## Documentation
 
