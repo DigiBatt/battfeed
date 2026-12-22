@@ -17,7 +17,7 @@ _TRANSPORT_KINDS = ("serial", "usb", "mock")
 #: transport kind -> (module that must be importable, pip extra that provides it)
 _HW_DEPS = {"serial": ("serial", "km003c"), "usb": ("usb", "km003c-usb")}
 _OBJECT_SIDES = ("output", "input")
-_INSTRUMENT_MODEL = "ChargerLAB POWER-Z KM003C"
+_INSTRUMENT_VENDOR = "ChargerLAB POWER-Z"
 
 
 def _module_available(name: str) -> bool:
@@ -43,7 +43,8 @@ def sample_from_reading(
     * ``voltage_average_volt``, ``current_average_ampere``: the meter's own
       smoothed averages.
     * ``meter_temperature_celsius``: the meter's internal temperature (not
-      the battery's); left out when the firmware has no reading.
+      the battery's); an empty string when the firmware reports no reading,
+      so the column is present in every row.
     * ``cc1_voltage_volt``, ``cc2_voltage_volt``, ``dplus_voltage_volt``,
       ``dminus_voltage_volt``: the USB-C configuration-channel and data-line
       voltages.
@@ -58,6 +59,8 @@ def sample_from_reading(
     side, for example a power bank discharging into a phone, and the
     meter's sign is kept.
     """
+    if object_side not in _OBJECT_SIDES:
+        raise ValueError(f'object_side must be "output" or "input", got {object_side!r}')
     sign = -1.0 if object_side == "output" else 1.0
     voltage = reading.vbus_uv / 1e6
     current = sign * reading.ibus_ua / 1e6
@@ -70,8 +73,7 @@ def sample_from_reading(
         sample["voltage_average_volt"] = reading.vbus_avg_uv / 1e6
         sample["current_average_ampere"] = sign * reading.ibus_avg_ua / 1e6
         temperature = reading.temperature_celsius
-        if temperature is not None:
-            sample["meter_temperature_celsius"] = temperature
+        sample["meter_temperature_celsius"] = "" if temperature is None else temperature
         sample["cc1_voltage_volt"] = reading.cc1_tenth_mv / 1e4
         sample["cc2_voltage_volt"] = reading.cc2_tenth_mv / 1e4
         sample["dplus_voltage_volt"] = reading.dplus_tenth_mv / 1e4
@@ -87,7 +89,8 @@ class Km003cSource:
     tablet, a laptop. Each :meth:`poll` asks the meter for one ADC reading
     (the command ChargerLAB documents for its meters) and returns one sample;
     the harvester's interval sets the rate. ChargerLAB's own software polls
-    about every 200 ms; faster works over USB.
+    about every 200 ms. The serial transport has been run on a KM003C; the
+    USB transport and the KM002C have not been tested on hardware.
 
     Field mapping, units and the sign rule are documented on
     :func:`sample_from_reading`. ``test_time_second`` is left to the
@@ -200,7 +203,7 @@ class Km003cSource:
         return {
             "source": self.name,
             "kind": "chargerlab-km003c",
-            "instrument_model": _INSTRUMENT_MODEL,
+            "instrument_model": f"{_INSTRUMENT_VENDOR} {identity.get('model', 'KM003C')}",
             "transport": self._transport_kind,
             "port": identity.get("port", self._port if self._transport_kind == "serial" else None),
             "usb_serial": identity.get("usb_serial"),
@@ -216,11 +219,20 @@ class Km003cSource:
         }
 
     def poll(self) -> list[dict[str, float | int | str]]:
-        """Return one sample, or raise when the meter cannot be reached."""
+        """Return one sample, or raise when the meter cannot be reached.
+
+        Any failure closes the transport, so the next poll reopens the meter:
+        an unplugged and replugged cable, or a port that died while the
+        computer slept, recovers without restarting the run.
+        """
         transport = self._ensure_open()
-        tid = self._next_tid()
-        frame = transport.exchange(build_get_adc(tid))
-        reading = adc_from_response(frame, transaction_id=tid)
+        try:
+            tid = self._next_tid()
+            frame = transport.exchange(build_get_adc(tid))
+            reading = adc_from_response(frame, transaction_id=tid)
+        except Exception:
+            self.close()
+            raise
         return [
             sample_from_reading(reading, object_side=self._object_side, extended=self._extended)
         ]

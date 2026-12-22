@@ -18,8 +18,11 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   and a `mock` meter. Read-only: the request builders refuse every command
   except the ADC request, which the meter answers without a session
   (Connect starts a record stream on current firmware and is refused too);
-  the authenticated 1000 SPS queue is not implemented. `discover()` lists
-  meters by USB id.
+  the authenticated 1000 SPS queue is not implemented. Transports check
+  every frame against the allowlist before writing and discard replies with
+  another transaction id; a failed poll closes the port so the next poll
+  reopens it. `discover()` lists meters by USB id. The serial transport is
+  tested on a KM003C; the USB transport and the KM002C are untested.
 
 - WMI source: state of charge, cycle count, and real static data. Each poll
   now also carries `state_of_charge_percent`

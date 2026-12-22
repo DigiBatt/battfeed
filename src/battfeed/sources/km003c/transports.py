@@ -10,9 +10,15 @@ hands to a transport come from its read-only builders.
   so nothing needs installing beyond ``pip install "battfeed[km003c]"``.
   ChargerLAB notes that the baud rate is ignored.
 * ``usb``: the vendor bulk interface (interface 0, endpoints ``0x01`` /
-  ``0x81``) through ``pyusb``. The fastest path, and the one the community
-  research documents. On Linux the in-kernel ``powerz`` hwmon driver may own
-  the interface and is detached; on Windows pyusb needs a libusb backend.
+  ``0x81``) through ``pyusb``, the path the community research documents.
+  Not yet run on hardware. On Linux the in-kernel ``powerz`` hwmon driver may
+  own the interface; it is detached on open and reattached on close. On
+  Windows pyusb needs a libusb backend.
+
+Every transport checks each request with
+:func:`~battfeed.sources.km003c.protocol.check_read_only` before writing it,
+and returns only a reply whose transaction id matches the request: stale
+replies (a late answer to an earlier request) are discarded.
 * ``mock``: a simulated meter, no hardware and no extras.
 
 Frames up to the ADC reply (52 bytes) fit in one 64-byte USB packet; the
@@ -24,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -38,6 +45,7 @@ from .protocol import (
     VID,
     AdcReading,
     build_adc_reply,
+    check_read_only,
     encode_adc,
     parse_extended_header,
     parse_header,
@@ -56,6 +64,13 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _PIDS = (PID_KM003C, PID_KM002C)
+_MODELS = {PID_KM003C: "KM003C", PID_KM002C: "KM002C"}
+#: Frames with another transaction id discarded before a reply counts as lost.
+_MAX_DISCARDED = 16
+_STREAMING_HINT = (
+    "if another program sent Connect, the meter may be streaming records; "
+    "unplug and replug its data cable"
+)
 
 
 class TransportError(Exception):
@@ -115,7 +130,7 @@ def find_serial_ports() -> list[dict[str, Any]]:
                     "port": port.device,
                     "usb_serial": port.serial_number,
                     "description": port.description,
-                    "model": "KM003C" if port.pid == PID_KM003C else "KM002C",
+                    "model": _MODELS[port.pid],
                 }
             )
     return found
@@ -141,10 +156,16 @@ class SerialTransport(Transport):
             raise TransportError('pyserial not installed: pip install "battfeed[km003c]"') from exc
         port = self._port_name or self._resolve_port()
         try:
-            handle = serial.Serial(port, baudrate=115200, timeout=self._timeout_s)
+            handle = serial.Serial(
+                port, baudrate=115200, timeout=self._timeout_s, write_timeout=self._timeout_s
+            )
         except Exception as exc:
             raise TransportError(f"cannot open {port}: {exc}") from exc
-        handle.reset_input_buffer()
+        try:
+            handle.reset_input_buffer()
+        except Exception as exc:
+            handle.close()
+            raise TransportError(f"cannot use {port}: {exc}") from exc
         self._serial = handle
         self._identity.setdefault("port", port)
         logger.info("KM003C opened on %s", port)
@@ -163,24 +184,40 @@ class SerialTransport(Transport):
         raise TransportError(f"several KM003C serial ports found ({listing}); pass port=...")
 
     def exchange(self, request: bytes) -> bytes:
+        check_read_only(request)
         if self._serial is None:
             self.open()
+        tid = request[1]
         try:
+            self._serial.reset_input_buffer()  # drop anything left from earlier exchanges
             self._serial.write(request)
-            head = self._read_exact(HEADER_LEN)
-            length = _reply_length(head)
-            if length is None:
-                head += self._read_exact(HEADER_LEN)
-                length = _reply_length(head)
-            assert length is not None
-            frame = head + self._read_exact(length - len(head))
+            deadline = time.monotonic() + self._timeout_s
+            discarded = 0
+            while True:
+                frame = self._read_frame()
+                if parse_header(frame).transaction_id == tid:
+                    return frame
+                discarded += 1
+                if discarded >= _MAX_DISCARDED or time.monotonic() > deadline:
+                    raise TransportError(
+                        f"no reply with transaction id {tid} after discarding {discarded} "
+                        f"frame(s) with other ids; {_STREAMING_HINT}"
+                    )
         except TransportError:
             self._resync()
             raise
         except Exception as exc:
             self._resync()
             raise TransportError(f"serial I/O failed: {exc}") from exc
-        return frame
+
+    def _read_frame(self) -> bytes:
+        head = self._read_exact(HEADER_LEN)
+        length = _reply_length(head)
+        if length is None:
+            head += self._read_exact(HEADER_LEN)
+            length = _reply_length(head)
+        assert length is not None
+        return head + self._read_exact(length - len(head))
 
     def _read_exact(self, count: int) -> bytes:
         data = bytes(self._serial.read(count)) if count > 0 else b""
@@ -223,6 +260,7 @@ class UsbTransport(Transport):
     def __init__(self, timeout_ms: int = 2000) -> None:
         self._timeout_ms = timeout_ms
         self._device: Any = None
+        self._detached_kernel_driver = False
         self._identity: dict[str, Any] = {}
 
     def open(self) -> None:
@@ -234,15 +272,23 @@ class UsbTransport(Transport):
         except ImportError as exc:  # pragma: no cover - guarded by the source
             raise TransportError('pyusb not installed: pip install "battfeed[km003c-usb]"') from exc
         device = None
-        for pid in _PIDS:
-            device = usb.core.find(idVendor=VID, idProduct=pid)
-            if device is not None:
-                break
+        try:
+            for pid in _PIDS:
+                device = usb.core.find(idVendor=VID, idProduct=pid)
+                if device is not None:
+                    break
+        except Exception as exc:  # usb.core.NoBackendError: no libusb on this machine
+            raise TransportError(
+                f"cannot search USB ({exc}); pyusb needs a libusb backend "
+                '(on Windows, or use transport="serial")'
+            ) from exc
         if device is None:
             raise TransportError("no KM003C found on USB (id 5fc9:0063)")
+        self._detached_kernel_driver = False
         try:
             if device.is_kernel_driver_active(self.interface):
                 device.detach_kernel_driver(self.interface)
+                self._detached_kernel_driver = True
         except (NotImplementedError, usb.core.USBError):
             pass  # no kernel drivers on this platform, or already detached
         try:
@@ -258,21 +304,50 @@ class UsbTransport(Transport):
             serial_number = usb.util.get_string(device, device.iSerialNumber)
         except Exception:  # pragma: no cover - descriptor read is a nicety
             serial_number = None
-        self._identity = {"usb_serial": serial_number} if serial_number else {}
+        self._identity = {"model": _MODELS.get(int(device.idProduct), "KM003C")}
+        if serial_number:
+            self._identity["usb_serial"] = serial_number
         logger.info("KM003C opened on USB")
 
     def exchange(self, request: bytes) -> bytes:
+        check_read_only(request)
         if self._device is None:
             self.open()
+        tid = request[1]
         try:
+            self._drain()
             self._device.write(self.endpoint_out, request, self._timeout_ms)
-            frame = bytes(self._device.read(self.endpoint_in, 1024, self._timeout_ms))
-            length = _reply_length(frame) if len(frame) >= HEADER_LEN else None
-            while length is not None and len(frame) < length:
-                frame += bytes(self._device.read(self.endpoint_in, 1024, self._timeout_ms))
+            deadline = time.monotonic() + self._timeout_ms / 1000
+            discarded = 0
+            while True:
+                frame = self._read_frame()
+                if len(frame) >= HEADER_LEN and parse_header(frame).transaction_id == tid:
+                    return frame
+                discarded += 1
+                if discarded >= _MAX_DISCARDED or time.monotonic() > deadline:
+                    raise TransportError(
+                        f"no reply with transaction id {tid} after discarding {discarded} "
+                        f"frame(s) with other ids; {_STREAMING_HINT}"
+                    )
+        except TransportError:
+            raise
         except Exception as exc:
             raise TransportError(f"USB I/O failed: {exc}") from exc
+
+    def _read_frame(self) -> bytes:
+        frame = bytes(self._device.read(self.endpoint_in, 1024, self._timeout_ms))
+        length = _reply_length(frame) if len(frame) >= HEADER_LEN else None
+        while length is not None and len(frame) < length:
+            frame += bytes(self._device.read(self.endpoint_in, 1024, self._timeout_ms))
         return frame
+
+    def _drain(self, max_transfers: int = 64) -> None:
+        """Discard whatever is waiting on the IN endpoint (a short read timeout ends it)."""
+        for _ in range(max_transfers):
+            try:
+                self._device.read(self.endpoint_in, 1024, 10)
+            except Exception:
+                return
 
     def close(self) -> None:
         device, self._device = self._device, None
@@ -285,6 +360,12 @@ class UsbTransport(Transport):
             usb.util.dispose_resources(device)
         except Exception:  # pragma: no cover - best effort
             logger.debug("USB release failed", exc_info=True)
+        if self._detached_kernel_driver:
+            self._detached_kernel_driver = False
+            try:
+                device.attach_kernel_driver(self.interface)
+            except Exception:  # pragma: no cover - best effort
+                logger.debug("reattaching the kernel driver failed", exc_info=True)
 
     def identity(self) -> dict[str, Any]:
         return dict(self._identity)
@@ -316,6 +397,7 @@ class MockTransport(Transport):
     def exchange(self, request: bytes) -> bytes:
         if not self._open:
             raise TransportError("mock meter is not open")
+        check_read_only(request)
         header = parse_header(request)
         tid = header.transaction_id
         if header.type == CMD_GET_DATA and header.attribute == ATT_ADC:

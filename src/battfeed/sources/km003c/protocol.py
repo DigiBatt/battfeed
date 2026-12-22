@@ -22,8 +22,9 @@ too: on KM003C firmware tested in December 2026, Connect over the CDC serial
 port starts a continuous stream of 20-byte records instead of answering
 Accept, which changes the meter's state. Settings writes, streaming control,
 resets, bootloader jumps and the encrypted memory/streaming commands are
-refused by :func:`build_request`, so a transport cannot change the meter's
-state. The meter's 1000-samples-per-second queue (AdcQueue) and
+refused by :func:`build_request`, and every transport checks each frame with
+:func:`check_read_only` before writing it, so a transport cannot change the
+meter's state. The meter's 1000-samples-per-second queue (AdcQueue) and
 its memory reads need an authentication step built on keys extracted from
 ChargerLAB's firmware; battfeed deliberately does not implement them.
 
@@ -59,6 +60,7 @@ __all__ = [
     "build_adc_reply",
     "build_get_adc",
     "build_request",
+    "check_read_only",
     "decode_adc",
     "encode_adc",
     "parse_extended_header",
@@ -94,8 +96,10 @@ HEADER_LEN = 4
 ADC_PAYLOAD_LEN = 44
 #: Bytes needed to decode the fields battfeed uses (through the internal VDD).
 ADC_PAYLOAD_MIN_LEN = 36
-#: ``temp_raw`` value the firmware writes when it has no temperature reading
-#: (throughout 1000 SPS streaming and briefly after a sample-rate change).
+#: ``temp_raw`` value the firmware writes when it has no temperature reading.
+#: Seen on every plain ADC reply from a KM003C in testing; the community
+#: research also reports it during 1000 SPS streaming and after a sample-rate
+#: change.
 TEMPERATURE_NOT_MEASURED = -32768
 
 _ADC_HEAD = struct.Struct("<6ih5H")  # vbus, ibus, vbus_avg, ibus_avg, 2 uncalibrated; temp; 5 lines
@@ -127,6 +131,25 @@ def build_request(cmd: int, transaction_id: int, attribute: int = 0) -> bytes:
         raise ValueError(f"transaction_id must be 0-255, got {transaction_id}")
     word = (cmd & 0x7F) | (transaction_id << 8) | ((attribute & 0x7FFF) << 17)
     return struct.pack("<I", word)
+
+
+def check_read_only(request: bytes) -> None:
+    """Raise :class:`ProtocolError` unless ``request`` is a read-only allowlisted frame.
+
+    Transports call this before writing, so only frames that
+    :func:`build_request` could have built ever reach the meter.
+    """
+    if len(request) != HEADER_LEN:
+        raise ProtocolError(
+            f"refusing to send a {len(request)}-byte frame: not in battfeed's read-only allowlist"
+        )
+    header = parse_header(request)
+    allowed = READ_ONLY_REQUESTS.get(header.type)
+    if allowed is None or header.attribute not in allowed:
+        raise ProtocolError(
+            f"refusing to send command {header.type:#04x} with attribute "
+            f"{header.attribute:#06x}: not in battfeed's read-only allowlist"
+        )
 
 
 def build_get_adc(transaction_id: int) -> bytes:
@@ -212,8 +235,8 @@ class AdcReading:
     """One ADC reply in device units (decoded, not yet converted)."""
 
     vbus_uv: int
-    #: Signed: positive from the input socket (USB-C female) to the output
-    #: plug (USB-C male), negative the other way.
+    #: Signed: negative from the input socket (USB-C female) to the output
+    #: plug (USB-C male), positive the other way (measured on a KM003C).
     ibus_ua: int
     vbus_avg_uv: int
     ibus_avg_ua: int

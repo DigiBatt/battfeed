@@ -17,6 +17,7 @@ from battfeed.sources.km003c.protocol import (
     VID,
     AdcReading,
     ProtocolError,
+    adc_from_response,
     build_adc_reply,
     build_get_adc,
     encode_adc,
@@ -64,6 +65,13 @@ def test_registered_as_builtin_source():
     assert "km003c" in available_sources()
     source = create_source("km003c", transport="mock")
     assert isinstance(source, Km003cSource)
+
+
+def test_listed_in_the_builtin_table():
+    # Found even without package metadata (frozen builds, stale editable installs).
+    from battfeed.registry import _BUILTINS, _load
+
+    assert _load(_BUILTINS["km003c"]) is Km003cSource
 
 
 def test_availability_is_none_or_a_reason():
@@ -118,9 +126,35 @@ def test_extended_columns():
     assert sample["dplus_voltage_volt"] == pytest.approx(0.6)
 
 
-def test_missing_temperature_leaves_the_column_out():
+def test_missing_temperature_keeps_an_empty_column():
+    # The column must exist in every row: BDF CSV headers are fixed by the first batch.
     sample = sample_from_reading(_reading(temperature_raw=TEMPERATURE_NOT_MEASURED), extended=True)
-    assert "meter_temperature_celsius" not in sample
+    assert set(sample) == EXTENDED_KEYS
+    assert sample["meter_temperature_celsius"] == ""
+
+
+#: A reply captured from a KM003C: charger on the socket, phone on the plug,
+#: screen showing 8.80 V and 1.59 A.
+HARDWARE_ADC_REPLY = bytes.fromhex(
+    "41 01 80 02 01 00 00 0b 81 59 86 00 15 b9 e7 ff 0d 51 86 00 7a bc e7 ff"
+    " 18 50 86 00 cf c9 e7 ff 00 80 45 3c d9 00 6d 18 6d 18 61 7e 00 80 03 f0 00 00 ff 02"
+)
+
+
+def test_captured_hardware_reply_decodes_with_charging_positive():
+    reading = adc_from_response(HARDWARE_ADC_REPLY, transaction_id=1)
+    sample = sample_from_reading(reading, extended=True)  # phone on the plug side
+    assert sample["voltage_volt"] == pytest.approx(8.804737)
+    assert sample["current_ampere"] == pytest.approx(1.591019)
+    assert sample["power_watt"] == pytest.approx(14.008504, abs=1e-5)
+    assert sample["meter_temperature_celsius"] == ""
+    assert sample["cc1_voltage_volt"] == pytest.approx(1.5429)
+    assert sample_from_reading(reading, object_side="input")["current_ampere"] < 0
+
+
+def test_sample_mapping_rejects_an_unknown_side():
+    with pytest.raises(ValueError, match="object_side"):
+        sample_from_reading(_reading(), object_side="plug")
 
 
 # --- the source over the mock meter ---------------------------------------------------
@@ -140,6 +174,13 @@ def test_mock_poll_returns_one_sample():
         assert later["current_ampere"] < sample["current_ampere"]  # the mock phone tapers
     finally:
         source.close()
+
+
+def test_transaction_ids_wrap_around():
+    source = Km003cSource(transport="mock")
+    for _ in range(300):
+        assert len(source.poll()) == 1
+    source.close()
 
 
 def test_close_is_idempotent_and_poll_reconnects():
@@ -212,6 +253,58 @@ def test_only_adc_requests_reach_the_meter(monkeypatch):
     assert meter.closed
 
 
+class _FlakyFactory:
+    """Builds transports; the first one fails its first exchange like a dead port."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+        self.closed = 0
+
+    def __call__(self, kind: str, port: object) -> Transport:
+        factory = self
+
+        class _Meter(_RecordingMeter):
+            def __init__(self, broken: bool) -> None:
+                super().__init__()
+                self.broken = broken
+
+            def open(self) -> None:
+                factory.opened += 1
+
+            def close(self) -> None:
+                factory.closed += 1
+
+            def exchange(self, request: bytes) -> bytes:
+                if self.broken:
+                    raise TransportError("serial I/O failed: device disconnected")
+                return super().exchange(request)
+
+        return _Meter(broken=self.opened == 0)
+
+
+def test_failed_poll_closes_the_port_and_the_next_poll_reopens(monkeypatch):
+    factory = _FlakyFactory()
+    monkeypatch.setattr(source_mod, "build_transport", factory)
+    source = Km003cSource(transport="mock")
+    with pytest.raises(TransportError, match="disconnected"):
+        source.poll()
+    assert (factory.opened, factory.closed) == (1, 1)
+    assert len(source.poll()) == 1
+    assert factory.opened == 2
+    source.close()
+
+
+class _IdentityMeter(_RecordingMeter):
+    def identity(self) -> dict[str, object]:
+        return {"port": "COM9", "model": "KM002C"}
+
+
+def test_instrument_model_follows_the_meter(monkeypatch):
+    monkeypatch.setattr(source_mod, "build_transport", lambda kind, port: _IdentityMeter())
+    meta = Km003cSource(transport="mock").metadata()
+    assert meta["instrument_model"] == "ChargerLAB POWER-Z KM002C"
+
+
 class _RejectingMeter(Transport):
     kind = "fake"
 
@@ -281,13 +374,35 @@ class _FakeSerial:
 
 
 def test_serial_reads_a_reply_by_its_headers():
-    reply = build_adc_reply(3, encode_adc(_reading()))
-    handle = _FakeSerial(reply + b"\x05\x04\x00\x00")  # the next reply must stay queued
+    # The fake's reset_input_buffer only counts, so bytes model data that
+    # arrives after the reset; the second reply must stay queued.
+    reply3 = build_adc_reply(3, encode_adc(_reading()))
+    reply4 = build_adc_reply(4, encode_adc(_reading()))
+    handle = _FakeSerial(reply3 + reply4)
     transport = SerialTransport(port="COM9")
     transport._serial = handle
-    assert transport.exchange(build_get_adc(3)) == reply
+    assert transport.exchange(build_get_adc(3)) == reply3
     assert bytes(handle.written) == build_get_adc(3)
-    assert transport.exchange(b"\x03\x04\x00\x00") == b"\x05\x04\x00\x00"
+    assert transport.exchange(build_get_adc(4)) == reply4
+    assert handle.resets == 2  # input flushed before every write
+
+
+def test_serial_discards_a_stale_reply():
+    stale = build_adc_reply(2, encode_adc(_reading()))  # a late answer to the previous poll
+    reply = build_adc_reply(3, encode_adc(_reading()))
+    transport = SerialTransport(port="COM9")
+    transport._serial = _FakeSerial(stale + reply)
+    assert transport.exchange(build_get_adc(3)) == reply
+
+
+def test_serial_gives_up_on_a_run_of_other_ids_and_resyncs():
+    others = build_adc_reply(9, encode_adc(_reading())) * 20
+    handle = _FakeSerial(others)
+    transport = SerialTransport(port="COM9")
+    transport._serial = handle
+    with pytest.raises(TransportError, match="streaming"):
+        transport.exchange(build_get_adc(3))
+    assert handle.resets == 2  # before the write, then the resync
 
 
 def test_serial_timeout_raises_and_resyncs():
@@ -297,20 +412,47 @@ def test_serial_timeout_raises_and_resyncs():
     transport._serial = handle
     with pytest.raises(TransportError, match="timed out"):
         transport.exchange(build_get_adc(3))
-    assert handle.resets == 1
+    assert handle.resets == 2  # before the write, then the resync
+
+
+@pytest.mark.parametrize("frame", [b"\x03\x04\x00\x00", b"\x02\x01\x00\x00", b"\x0c\x01\x04\x00"])
+def test_transports_refuse_frames_outside_the_allowlist(frame):
+    serial = SerialTransport(port="COM9")
+    handle = _FakeSerial(b"")
+    serial._serial = handle
+    with pytest.raises(ProtocolError, match="allowlist"):
+        serial.exchange(frame)
+    assert handle.written == bytearray()
+    usb_transport = UsbTransport()
+    device = _FakeUsbDevice([])
+    usb_transport._device = device
+    with pytest.raises(ProtocolError, match="allowlist"):
+        usb_transport.exchange(frame)
+    assert device.written == []
+    mock = transports_mod.MockTransport()
+    mock.open()
+    with pytest.raises(ProtocolError, match="allowlist"):
+        mock.exchange(frame)
 
 
 class _FakeUsbDevice:
-    def __init__(self, transfers: list[bytes]) -> None:
-        self.transfers = list(transfers)
+    """``stale`` is readable at once; ``transfers`` arrive after the next write."""
+
+    def __init__(self, transfers: list[bytes], stale: list[bytes] | None = None) -> None:
+        self.readable = list(stale or [])
+        self.pending = list(transfers)
         self.written: list[bytes] = []
 
     def write(self, endpoint: int, data: bytes, timeout: int) -> int:
         self.written.append(bytes(data))
+        self.readable.extend(self.pending)
+        self.pending = []
         return len(data)
 
     def read(self, endpoint: int, size: int, timeout: int) -> bytes:
-        return self.transfers.pop(0)
+        if not self.readable:
+            raise TimeoutError("USB read timed out")
+        return self.readable.pop(0)
 
 
 def test_usb_assembles_a_reply_split_across_transfers():
@@ -318,6 +460,29 @@ def test_usb_assembles_a_reply_split_across_transfers():
     transport = UsbTransport()
     transport._device = _FakeUsbDevice([reply[:30], reply[30:]])
     assert transport.exchange(build_get_adc(8)) == reply
+
+
+def test_usb_drains_stale_data_before_writing():
+    stale = build_adc_reply(7, encode_adc(_reading()))
+    reply = build_adc_reply(8, encode_adc(_reading()))
+    transport = UsbTransport()
+    transport._device = _FakeUsbDevice([reply], stale=[stale])
+    assert transport.exchange(build_get_adc(8)) == reply
+
+
+def test_usb_discards_a_reply_with_another_id():
+    other = build_adc_reply(5, encode_adc(_reading()))
+    reply = build_adc_reply(8, encode_adc(_reading()))
+    transport = UsbTransport()
+    transport._device = _FakeUsbDevice([other, reply])
+    assert transport.exchange(build_get_adc(8)) == reply
+
+
+def test_usb_timeout_becomes_a_transport_error():
+    transport = UsbTransport()
+    transport._device = _FakeUsbDevice([])
+    with pytest.raises(TransportError, match="USB I/O failed"):
+        transport.exchange(build_get_adc(8))
 
 
 def _fake_pyserial(monkeypatch, ports):
