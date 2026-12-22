@@ -31,6 +31,7 @@ _BUILTINS: dict[str, str] = {
     "csvtail": "battfeed.sources.csvtail:CsvTailSource",
     "wmi": "battfeed.sources.wmi_battery:WmiBatterySource",
     "mc3000": "battfeed.sources.mc3000:Mc3000Source",
+    "km003c": "battfeed.sources.km003c:Km003cSource",
     "android": "battfeed.sources.android:AndroidBatterySource",
     "dji": "battfeed.sources.dji:DjiFlightLogSource",
 }

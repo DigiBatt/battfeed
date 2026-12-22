@@ -37,6 +37,8 @@ Optional capability lives behind extras; the core never grows a dependency:
 | `battfeed[wmi]` | wmi | `wmi` source: the local Windows laptop/tablet battery |
 | `battfeed[mc3000-ble]` | bleak | SkyRC MC3000 charger over Bluetooth LE (the `mock` transport needs no extra) |
 | `battfeed[mc3000-usb]` | pyusb | SkyRC MC3000 over USB |
+| `battfeed[km003c]` | pyserial | ChargerLAB POWER-Z KM003C USB-C meter over its virtual serial port (the `mock` transport needs no extra) |
+| `battfeed[km003c-usb]` | pyusb | KM003C over its vendor bulk interface |
 | `battfeed[parquet]` | pyarrow | `ParquetSink`: write captures as Parquet for analysis |
 | `battfeed[bdf]` | batterydf | `validate_file()`: check output against the BDF reference implementation |
 | `battfeed[dev]` | pytest, ruff, mypy | the development toolchain |

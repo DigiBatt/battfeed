@@ -10,7 +10,7 @@ jobs:
   # Without source extras (dev tooling only). This is the leg that catches
   # accidental hard imports of optional dependencies (invariant I6): every
   # optional-dependency skip path is exercised because none of the extras
-  # (wmi, bleak, pyusb, batterydf) are installed.
+  # (wmi, bleak, pyusb, pyserial, batterydf) are installed.
   quality:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -44,7 +44,7 @@ jobs:
         run: pytest -q
 
   # With source extras installed, so the other side of every optional-dependency
-  # skip is exercised: sources that import wmi / bleak / pyusb / batterydf run
+  # skip is exercised: sources that import wmi / bleak / pyusb / pyserial / batterydf run
   # their real import paths instead of reporting "unavailable". Extras are
   # per-OS because the wmi package (pywin32) only installs on Windows. This job
   # deliberately runs a SINGLE Python (3.12): the extras-free quality matrix
@@ -58,9 +58,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            extras: "dev,mc3000-ble,mc3000-usb,bdf"
+            extras: "dev,mc3000-ble,mc3000-usb,km003c,bdf"
           - os: windows-latest
-            extras: "dev,wmi,mc3000-ble,mc3000-usb,bdf"
+            extras: "dev,wmi,mc3000-ble,mc3000-usb,km003c,bdf"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
