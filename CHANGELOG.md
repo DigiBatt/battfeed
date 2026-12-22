@@ -8,6 +8,19 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Added
 
+- KM003C source (`km003c`): ChargerLAB POWER-Z KM003C/KM002C USB-C meters.
+  Each poll sends the documented GetData ADC request and emits
+  `voltage_volt`, `current_ampere` and `power_watt`; `extended=true` adds
+  the meter's averages, its temperature and the CC/D+/D- line voltages.
+  `object_side` maps the meter's current direction onto the BDF sign
+  convention. Transports: `serial` (CDC virtual serial port,
+  `battfeed[km003c]`), `usb` (vendor bulk interface, `battfeed[km003c-usb]`)
+  and a `mock` meter. Read-only: the request builders refuse every command
+  except the ADC request, which the meter answers without a session
+  (Connect starts a record stream on current firmware and is refused too);
+  the authenticated 1000 SPS queue is not implemented. `discover()` lists
+  meters by USB id.
+
 - WMI source: state of charge, cycle count, and real static data. Each poll
   now also carries `state_of_charge_percent`
   (`RemainingCapacity`/`FullChargedCapacity`, matched per pack by

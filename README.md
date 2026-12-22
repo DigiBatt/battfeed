@@ -42,6 +42,8 @@ pip install battfeed
 | `pip install battfeed[wmi]` | `wmi`       | `WmiBatterySource` (Windows laptop/tablet battery) |
 | `pip install battfeed[mc3000-ble]` | `bleak` | `Mc3000Source` over Bluetooth LE (the `mock` transport needs no extra) |
 | `pip install battfeed[mc3000-usb]` | `pyusb` | `Mc3000Source` over USB |
+| `pip install battfeed[km003c]` | `pyserial` | `Km003cSource` over the meter's virtual serial port (the `mock` transport needs no extra) |
+| `pip install battfeed[km003c-usb]` | `pyusb` | `Km003cSource` over the meter's vendor bulk interface |
 | `pip install battfeed[parquet]` | `pyarrow` | `ParquetSink` — write captures as Parquet for analysis |
 | `pip install battfeed[bdf]` | `batterydf` | `validate_file()` — check emitted files against the BDF reference implementation |
 | `pip install battfeed[dev]` | `pytest`, `ruff`, `mypy` | development                          |
@@ -316,6 +318,7 @@ so an hour-long tape replays in milliseconds. See `examples/streaming_source.py`
 | `csvtail`   | `CsvTailSource`       | Tails a growing CSV log; you supply the column map and unit scale factors.  |
 | `wmi`       | `WmiBatterySource`    | Polls the local Windows battery via WMI (`battfeed[wmi]`, Windows only).     |
 | `mc3000`    | `Mc3000Source`        | SkyRC MC3000 charger/analyzer, one slot per instance, over BLE/USB (or a built-in mock transport for demos). |
+| `km003c`    | `Km003cSource`        | ChargerLAB POWER-Z KM003C USB-C meter: voltage, current and power of the USB-C connection a battery is plugged into, over serial/USB (or a built-in mock meter). Read-only. |
 | `android`   | `AndroidBatterySource` | Android device battery via `adb` (dumpsys + sysfs); pure stdlib.           |
 | `dji`       | `DjiFlightLogSource`  | Import DJI Fly flight-log records (`*.txt`/`*.dat`) as one BDF file per (aircraft+battery, flight), via `battfeed import`. Wraps the external `dji-log` binary. Record files come from untrusted media, so battfeed passes the path safely to `dji-log` and quarantines anything malformed. Decrypting v13+ records calls DJI's keychain API. |
 

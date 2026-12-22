@@ -46,6 +46,19 @@ test_time_second,voltage_volt,current_ampere,cumulative_capacity_ah,surface_temp
 
 Supports discovery (`battfeed discover --source mc3000`, BLE scan on the advertised FFE0 service) and `--opt address=auto` single-device auto-selection.
 
+## `km003c` (ChargerLAB POWER-Z KM003C USB-C meter)
+
+An inline USB-C meter: the battery under test is whatever is plugged into one side of it (a power bank, phone, tablet or laptop). Each poll asks the meter for one ADC reading, the command ChargerLAB documents for its meters, so `--interval` sets the rate (ChargerLAB's own software polls about every 200 ms). Transports: `serial` (default, the meter's virtual serial port, `battfeed[km003c]`), `usb` (the vendor bulk interface, `battfeed[km003c-usb]`) or `mock` (a simulated meter, no extra, no hardware).
+
+`object_side` sets the current's sign for the BDF convention: `output` (default) when the battery under test is on the meter's USB-C plug side, for example a power bank being charged through it; `input` when the battery feeds the USB-C socket side, for example a power bank discharging into a phone. `extended=true` adds the meter's smoothed averages, its internal temperature and the CC1/CC2/D+/D− voltages (non-vocabulary columns, off by default).
+
+```console
+$ battfeed collect --source km003c --opt transport=mock --opt object_side=input --duration 4 --interval 1 --institution LOCAL --cell PowerBank
+Collected 4 sample(s) from 'km003c' in 4.0 s -> LOCAL__PowerBank__20261209_001.bdf.csv
+```
+
+Read-only: only the ADC request can be built, and the meter answers it without a session handshake. Connect is refused as well, because on current KM003C firmware it starts a continuous record stream over the serial port. The meter's 1000 samples/s queue needs an authentication step built on keys extracted from ChargerLAB's firmware, which battfeed does not implement. Supports discovery (`battfeed discover --source km003c` lists meters by USB id) and `port=auto` single-meter selection. The serial path has been checked against a KM003C on Windows; the USB path follows ChargerLAB's documentation and the community protocol research and has not been run on hardware yet.
+
 ## `android`
 
 Android device battery via `adb shell` (dumpsys + sysfs), pure stdlib — only the platform-tools `adb` executable is needed. `serial=None` re-resolves the device every poll; `serial=auto` pins the single unambiguous device for the run; a fixed serial pins that device. Supports discovery (adb-connected devices plus mDNS wireless-debugging listeners). `include_soc=true` adds a `state_of_charge_percent` column (non-vocabulary, off by default; falls back to dumpsys `level`/`scale` where sysfs is SELinux-blocked).
