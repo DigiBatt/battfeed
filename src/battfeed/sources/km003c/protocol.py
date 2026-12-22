@@ -150,6 +150,12 @@ def check_read_only(request: bytes) -> None:
             f"refusing to send command {header.type:#04x} with attribute "
             f"{header.attribute:#06x}: not in battfeed's read-only allowlist"
         )
+    # Reserved and unused bits must be clear: only exact builder output passes.
+    if request != build_request(header.type, header.transaction_id, header.attribute):
+        raise ProtocolError(
+            f"refusing to send {request.hex(' ')}: reserved bits set, not in battfeed's "
+            "read-only allowlist"
+        )
 
 
 def build_get_adc(transaction_id: int) -> bytes:

@@ -126,11 +126,10 @@ def test_extended_columns():
     assert sample["dplus_voltage_volt"] == pytest.approx(0.6)
 
 
-def test_missing_temperature_keeps_an_empty_column():
-    # The column must exist in every row: BDF CSV headers are fixed by the first batch.
+def test_missing_temperature_leaves_the_column_out():
+    # Omitted rather than "" so numeric sinks (HTTP, Parquet) never see a string.
     sample = sample_from_reading(_reading(temperature_raw=TEMPERATURE_NOT_MEASURED), extended=True)
-    assert set(sample) == EXTENDED_KEYS
-    assert sample["meter_temperature_celsius"] == ""
+    assert set(sample) == EXTENDED_KEYS - {"meter_temperature_celsius"}
 
 
 #: A reply captured from a KM003C: charger on the socket, phone on the plug,
@@ -147,7 +146,7 @@ def test_captured_hardware_reply_decodes_with_charging_positive():
     assert sample["voltage_volt"] == pytest.approx(8.804737)
     assert sample["current_ampere"] == pytest.approx(1.591019)
     assert sample["power_watt"] == pytest.approx(14.008504, abs=1e-5)
-    assert sample["meter_temperature_celsius"] == ""
+    assert "meter_temperature_celsius" not in sample
     assert sample["cc1_voltage_volt"] == pytest.approx(1.5429)
     assert sample_from_reading(reading, object_side="input")["current_ampere"] < 0
 
@@ -415,7 +414,17 @@ def test_serial_timeout_raises_and_resyncs():
     assert handle.resets == 2  # before the write, then the resync
 
 
-@pytest.mark.parametrize("frame", [b"\x03\x04\x00\x00", b"\x02\x01\x00\x00", b"\x0c\x01\x04\x00"])
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b"\x03\x04\x00\x00",  # Disconnect
+        b"\x02\x01\x00\x00",  # Connect
+        b"\x0c\x01\x04\x00",  # GetData AdcQueue
+        b"\x8c\x01\x02\x00",  # GetData ADC with the reserved bit 7 set
+        b"\x0c\x01\x03\x00",  # GetData ADC with the unused bit 16 set
+        b"\x0c\x01\x02\x00\x00",  # five bytes
+    ],
+)
 def test_transports_refuse_frames_outside_the_allowlist(frame):
     serial = SerialTransport(port="COM9")
     handle = _FakeSerial(b"")
@@ -485,6 +494,82 @@ def test_usb_timeout_becomes_a_transport_error():
         transport.exchange(build_get_adc(8))
 
 
+class _FakePyusbDevice:
+    idProduct = PID_KM003C
+    iSerialNumber = 3
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def is_kernel_driver_active(self, interface: int) -> bool:
+        return True
+
+    def detach_kernel_driver(self, interface: int) -> None:
+        self.calls.append("detach")
+
+    def attach_kernel_driver(self, interface: int) -> None:
+        self.calls.append("attach")
+
+    def get_active_configuration(self) -> object:
+        return object()
+
+
+def _fake_pyusb(monkeypatch, device, *, claim_fails=False):
+    usb_mod = types.ModuleType("usb")
+    core = types.ModuleType("usb.core")
+    util = types.ModuleType("usb.util")
+
+    class USBError(Exception):
+        pass
+
+    def claim_interface(dev, interface):
+        if claim_fails:
+            raise USBError("busy")
+        dev.calls.append("claim")
+
+    core.USBError = USBError  # type: ignore[attr-defined]
+    core.find = lambda idVendor, idProduct: device if idProduct == PID_KM003C else None  # type: ignore[attr-defined]
+    util.claim_interface = claim_interface  # type: ignore[attr-defined]
+    util.release_interface = lambda dev, interface: dev.calls.append("release")  # type: ignore[attr-defined]
+    util.dispose_resources = lambda dev: dev.calls.append("dispose")  # type: ignore[attr-defined]
+    util.get_string = lambda dev, index: "084801"  # type: ignore[attr-defined]
+    usb_mod.core = core  # type: ignore[attr-defined]
+    usb_mod.util = util  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "usb", usb_mod)
+    monkeypatch.setitem(sys.modules, "usb.core", core)
+    monkeypatch.setitem(sys.modules, "usb.util", util)
+
+
+def test_usb_close_releases_then_reattaches_then_disposes(monkeypatch):
+    device = _FakePyusbDevice()
+    _fake_pyusb(monkeypatch, device)
+    transport = UsbTransport()
+    transport.open()
+    assert transport.identity() == {"model": "KM003C", "usb_serial": "084801"}
+    transport.close()
+    assert device.calls == ["detach", "claim", "release", "attach", "dispose"]
+
+
+def test_usb_failed_claim_reattaches_the_kernel_driver(monkeypatch):
+    device = _FakePyusbDevice()
+    _fake_pyusb(monkeypatch, device, claim_fails=True)
+    transport = UsbTransport()
+    with pytest.raises(TransportError, match="cannot claim"):
+        transport.open()
+    assert device.calls == ["detach", "attach"]
+
+
+def test_usb_without_a_backend_is_a_transport_error(monkeypatch):
+    _fake_pyusb(monkeypatch, _FakePyusbDevice())
+
+    def no_backend(idVendor, idProduct):
+        raise RuntimeError("No backend available")
+
+    monkeypatch.setattr(sys.modules["usb.core"], "find", no_backend)
+    with pytest.raises(TransportError, match="libusb backend"):
+        UsbTransport().open()
+
+
 def _fake_pyserial(monkeypatch, ports):
     serial_mod = types.ModuleType("serial")
     tools_mod = types.ModuleType("serial.tools")
@@ -531,3 +616,46 @@ def test_auto_port_with_no_meter(monkeypatch):
     _fake_pyserial(monkeypatch, [])
     with pytest.raises(TransportError, match="no KM003C"):
         transports_mod.SerialTransport()._resolve_port()
+
+
+class _OpenableSerial:
+    instances: list["_OpenableSerial"] = []
+    fail_reset = False
+
+    def __init__(self, port, baudrate, timeout, write_timeout):
+        self.port = port
+        self.closed = False
+        _OpenableSerial.instances.append(self)
+
+    def reset_input_buffer(self) -> None:
+        if _OpenableSerial.fail_reset:
+            raise OSError("device not functioning")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _serial_with_open(monkeypatch, ports, *, fail_reset=False):
+    _fake_pyserial(monkeypatch, ports)
+    _OpenableSerial.instances = []
+    _OpenableSerial.fail_reset = fail_reset
+    sys.modules["serial"].Serial = _OpenableSerial  # type: ignore[attr-defined]
+
+
+def test_serial_explicit_port_takes_the_meter_identity(monkeypatch):
+    _serial_with_open(monkeypatch, [_port("COM7", VID, transports_mod.PID_KM002C)])
+    transport = SerialTransport(port="com7")
+    transport.open()
+    assert transport.identity()["model"] == "KM002C"
+    assert transport.identity()["usb_serial"] == "0123456789"
+    transport.close()
+    assert _OpenableSerial.instances[0].closed
+
+
+def test_serial_failed_reset_closes_the_handle(monkeypatch):
+    _serial_with_open(monkeypatch, [_port("COM7", VID, PID_KM003C)], fail_reset=True)
+    transport = SerialTransport(port="COM7")
+    with pytest.raises(TransportError, match="cannot use COM7"):
+        transport.open()
+    assert _OpenableSerial.instances[0].closed
+    transport.close()  # nothing left to close

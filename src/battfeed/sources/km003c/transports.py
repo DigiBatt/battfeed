@@ -14,12 +14,12 @@ hands to a transport come from its read-only builders.
   Not yet run on hardware. On Linux the in-kernel ``powerz`` hwmon driver may
   own the interface; it is detached on open and reattached on close. On
   Windows pyusb needs a libusb backend.
+* ``mock``: a simulated meter, no hardware and no extras.
 
 Every transport checks each request with
 :func:`~battfeed.sources.km003c.protocol.check_read_only` before writing it,
 and returns only a reply whose transaction id matches the request: stale
 replies (a late answer to an earlier request) are discarded.
-* ``mock``: a simulated meter, no hardware and no extras.
 
 Frames up to the ADC reply (52 bytes) fit in one 64-byte USB packet; the
 serial transport reads a reply by its headers because a serial port has no
@@ -38,7 +38,6 @@ from .protocol import (
     ATT_ADC,
     CMD_GET_DATA,
     CMD_PUT_DATA,
-    CMD_REJECT,
     HEADER_LEN,
     PID_KM002C,
     PID_KM003C,
@@ -68,8 +67,8 @@ _MODELS = {PID_KM003C: "KM003C", PID_KM002C: "KM002C"}
 #: Frames with another transaction id discarded before a reply counts as lost.
 _MAX_DISCARDED = 16
 _STREAMING_HINT = (
-    "if another program sent Connect, the meter may be streaming records; "
-    "unplug and replug its data cable"
+    "if another program sent Connect, the meter may be streaming records "
+    "(a Disconnect stops that; battfeed does not send one), or the reply was lost"
 )
 
 
@@ -154,7 +153,11 @@ class SerialTransport(Transport):
             import serial  # lazy: optional dependency
         except ImportError as exc:  # pragma: no cover - guarded by the source
             raise TransportError('pyserial not installed: pip install "battfeed[km003c]"') from exc
-        port = self._port_name or self._resolve_port()
+        if self._port_name:
+            port = self._port_name
+            self._identity_from_enumeration(port)
+        else:
+            port = self._resolve_port()
         try:
             handle = serial.Serial(
                 port, baudrate=115200, timeout=self._timeout_s, write_timeout=self._timeout_s
@@ -169,6 +172,17 @@ class SerialTransport(Transport):
         self._serial = handle
         self._identity.setdefault("port", port)
         logger.info("KM003C opened on %s", port)
+
+    def _identity_from_enumeration(self, port: str) -> None:
+        """Fill model and USB serial for an explicit port when it is a known meter."""
+        try:
+            candidates = find_serial_ports()
+        except Exception:  # enumeration is a nicety here
+            return
+        for candidate in candidates:
+            if str(candidate["port"]).lower() == port.lower():
+                self._identity = {k: v for k, v in candidate.items() if v is not None}
+                return
 
     def _resolve_port(self) -> str:
         candidates = find_serial_ports()
@@ -298,6 +312,7 @@ class UsbTransport(Transport):
         try:
             usb.util.claim_interface(device, self.interface)
         except usb.core.USBError as exc:
+            self._reattach_kernel_driver(device)
             raise TransportError(f"cannot claim the KM003C vendor interface: {exc}") from exc
         self._device = device
         try:
@@ -355,17 +370,27 @@ class UsbTransport(Transport):
             return
         try:
             import usb.util
-
+        except ImportError:  # pragma: no cover - open() needed it
+            return
+        try:
             usb.util.release_interface(device, self.interface)
-            usb.util.dispose_resources(device)
         except Exception:  # pragma: no cover - best effort
             logger.debug("USB release failed", exc_info=True)
-        if self._detached_kernel_driver:
-            self._detached_kernel_driver = False
-            try:
-                device.attach_kernel_driver(self.interface)
-            except Exception:  # pragma: no cover - best effort
-                logger.debug("reattaching the kernel driver failed", exc_info=True)
+        # Reattach before dispose: disposing first would make pyusb reopen the handle.
+        self._reattach_kernel_driver(device)
+        try:
+            usb.util.dispose_resources(device)
+        except Exception:  # pragma: no cover - best effort
+            logger.debug("USB dispose failed", exc_info=True)
+
+    def _reattach_kernel_driver(self, device: Any) -> None:
+        if not self._detached_kernel_driver:
+            return
+        self._detached_kernel_driver = False
+        try:
+            device.attach_kernel_driver(self.interface)
+        except Exception:  # pragma: no cover - best effort
+            logger.debug("reattaching the kernel driver failed", exc_info=True)
 
     def identity(self) -> dict[str, Any]:
         return dict(self._identity)
@@ -400,9 +425,8 @@ class MockTransport(Transport):
         check_read_only(request)
         header = parse_header(request)
         tid = header.transaction_id
-        if header.type == CMD_GET_DATA and header.attribute == ATT_ADC:
-            return build_adc_reply(tid, encode_adc(self._reading()))
-        return bytes([CMD_REJECT, tid, 0, 0])
+        assert header.type == CMD_GET_DATA and header.attribute == ATT_ADC  # allowlist above
+        return build_adc_reply(tid, encode_adc(self._reading()))
 
     def _reading(self) -> AdcReading:
         t = float(self._step)

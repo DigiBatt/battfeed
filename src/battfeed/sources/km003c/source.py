@@ -43,8 +43,10 @@ def sample_from_reading(
     * ``voltage_average_volt``, ``current_average_ampere``: the meter's own
       smoothed averages.
     * ``meter_temperature_celsius``: the meter's internal temperature (not
-      the battery's); an empty string when the firmware reports no reading,
-      so the column is present in every row.
+      the battery's); left out when the firmware reports no reading (the
+      tested KM003C never reported one). A CSV header inferred from the
+      first batch keeps the column only if that batch carries it; pass an
+      explicit column list to the sink to keep it regardless.
     * ``cc1_voltage_volt``, ``cc2_voltage_volt``, ``dplus_voltage_volt``,
       ``dminus_voltage_volt``: the USB-C configuration-channel and data-line
       voltages.
@@ -73,7 +75,8 @@ def sample_from_reading(
         sample["voltage_average_volt"] = reading.vbus_avg_uv / 1e6
         sample["current_average_ampere"] = sign * reading.ibus_avg_ua / 1e6
         temperature = reading.temperature_celsius
-        sample["meter_temperature_celsius"] = "" if temperature is None else temperature
+        if temperature is not None:
+            sample["meter_temperature_celsius"] = temperature
         sample["cc1_voltage_volt"] = reading.cc1_tenth_mv / 1e4
         sample["cc2_voltage_volt"] = reading.cc2_tenth_mv / 1e4
         sample["dplus_voltage_volt"] = reading.dplus_tenth_mv / 1e4
