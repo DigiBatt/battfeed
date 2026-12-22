@@ -306,10 +306,10 @@ class UsbTransport(Transport):
         except (NotImplementedError, usb.core.USBError):
             pass  # no kernel drivers on this platform, or already detached
         try:
-            device.get_active_configuration()
-        except usb.core.USBError:
-            device.set_configuration()
-        try:
+            try:
+                device.get_active_configuration()
+            except usb.core.USBError:
+                device.set_configuration()
             usb.util.claim_interface(device, self.interface)
         except usb.core.USBError as exc:
             self._reattach_kernel_driver(device)

@@ -559,6 +559,24 @@ def test_usb_failed_claim_reattaches_the_kernel_driver(monkeypatch):
     assert device.calls == ["detach", "attach"]
 
 
+def test_usb_failed_configuration_reattaches_the_kernel_driver(monkeypatch):
+    device = _FakePyusbDevice()
+    _fake_pyusb(monkeypatch, device)
+    usb_error = sys.modules["usb.core"].USBError
+
+    def unconfigured() -> object:
+        raise usb_error("not configured")
+
+    def set_configuration() -> None:
+        raise usb_error("set_configuration failed")
+
+    device.get_active_configuration = unconfigured  # type: ignore[method-assign]
+    device.set_configuration = set_configuration  # type: ignore[attr-defined]
+    with pytest.raises(TransportError, match="cannot claim"):
+        UsbTransport().open()
+    assert device.calls == ["detach", "attach"]
+
+
 def test_usb_without_a_backend_is_a_transport_error(monkeypatch):
     _fake_pyusb(monkeypatch, _FakePyusbDevice())
 
